@@ -24,37 +24,39 @@
 # Sealpack: build and recover self-contained, passphrase-encrypted backups.
 set -euo pipefail
 umask 077
-unset TAR_OPTIONS
+unset TAR_OPTIONS CDPATH GLOBIGNORE
 
 readonly script_name=sealpack.sh
-readonly payload_name=private_keys.tar.gpg
-readonly root_name=private_keys
+readonly payload_name=sealed.tar.gpg
 
 fail() { printf '%s: %s\n' "$script_name" "$*" >&2; exit 1; }
 
 usage() {
     cat <<'HELP'
 Usage:
-  bash sealpack.sh encrypt SOURCE_DIR OUTPUT.tgz
-  bash sealpack.sh encrypt OUTPUT.tgz
-  bash sealpack.sh decrypt [BACKUP.tgz|private_keys.tar.gpg]
+  bash sealpack.sh -e [SOURCE_DIR] OUTPUT.tgz
+  bash sealpack.sh -d [BACKUP.tgz|sealed.tar.gpg]
   bash sealpack.sh -h|--help
 
+  -e, --encrypt    Pack a directory under its original name.
+  -d, --decrypt    Recover one directory in a private workspace.
+  -h, --help       Show this help.
+
 Encrypt:
-  SOURCE_DIR must be an existing directory named private_keys.
-  With only OUTPUT.tgz, use the directory containing this script; that
-  directory must be named private_keys. The output parent must exist.
-  The output must be outside SOURCE_DIR and must not already exist.
-  The running script is included in both archive layers, without changing
-  SOURCE_DIR. Only regular files and directories are supported.
+  Omit SOURCE_DIR to pack the directory containing this script, including
+  hidden files. Specify it explicitly if it contains .git or sealed.tar.gpg.
+  Use a new .tgz path in an existing directory outside the source tree.
+  Use single-line paths for the script, source, output and workspace.
+  Only regular files and directories are supported. The running script
+  replaces the top-level sealpack.sh in the archive only.
 
 Decrypt:
   Read a .tgz/.tar.gz archive directly, or its extracted .tar.gpg payload.
-  With no argument, read private_keys.tar.gpg beside this script.
+  With no argument, read sealed.tar.gpg beside this script.
   Linux: use /dev/shm (must be tmpfs).
-  Git Bash: set PRIVATE_KEYS_WORKROOT to an existing secure working directory
+  Git Bash: set SEALPACK_WORKROOT to an existing secure working directory
   on a RAM disk or encrypted volume (for example /r/secure).
-  On success, print the absolute path of the recovered private_keys directory.
+  On success, print the absolute path of the recovered directory.
   The caller must remove its parent working directory when finished.
 
   Use a trusted copy of this script, not an unverified outer archive member.
@@ -65,8 +67,19 @@ HELP
 
 usage_error() { usage >&2; exit 2; }
 
+# Keep the returned recovery path usable as a single line. Check before
+# command substitution can silently strip a trailing newline from a name.
+resolve_dir() {
+    local dir=$1
+    [[ $dir != - ]] || dir=./-  # cd treats a lone dash as OLDPWD.
+    cd -P -- "$dir" || return 1
+    [[ $PWD != *$'\n'* && $PWD != *$'\r'* ]] || return 1
+    printf '%s\n' "$PWD"
+}
+
 # The location of the invoked script, not the caller's working directory.
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+[[ ${BASH_SOURCE[0]} != *$'\n'* && ${BASH_SOURCE[0]} != *$'\r'* ]] || fail 'invalid script path'
+script_dir=$(resolve_dir "$(dirname -- "${BASH_SOURCE[0]}")") || fail 'invalid script directory'
 script_path="$script_dir/$(basename -- "${BASH_SOURCE[0]}")"
 
 work=''
@@ -104,57 +117,58 @@ inside_source() {
 }
 
 encrypt() {
-    local src outdir name out bad file
-    local -a members=()
+    local src outdir out bad root replacement
     case $# in
-        1) src=$script_dir; out=$1 ;;
+        1)
+            src=$script_dir; out=$1
+            [[ ! -e "$src/.git" && ! -e "$src/$payload_name" ]] ||
+                fail 'specify SOURCE_DIR explicitly when .git or sealed.tar.gpg is present'
+            printf 'Source: %s\n' "$src" >&2
+            ;;
         2) src=$1; out=$2 ;;
         *) usage_error ;;
     esac
     [[ -n "$src" && -n "$out" ]] || usage_error
-    src=$(cd -- "$src" && pwd -P) || fail 'source directory must exist'
-    [[ ${src##*/} == "$root_name" ]] || fail "source directory must be named $root_name"
+    src=$(resolve_dir "$src") || fail 'invalid source directory'
+    root=${src##*/}
+    [[ -n "$root" ]] || fail 'cannot archive the filesystem root'
     bad=$(find "$src" ! -type d ! -type f -print -quit)
     [[ -z "$bad" ]] || fail "unsupported file type: $bad"
     if [[ -e "$src/$script_name" && ! -f "$src/$script_name" ]]; then
         fail "reserved path is not a regular file: $src/$script_name"
     fi
 
-    outdir=$(cd -- "$(dirname -- "$out")" && pwd -P) || fail 'output directory must exist'
-    name=$(basename -- "$out")
-    [[ "$name" == *.tgz ]] || fail 'output filename must end in .tgz'
-    out="${outdir%/}/$name"
+    [[ "$out" == *.tgz && "$out" != *$'\n'* && "$out" != *$'\r'* ]] ||
+        fail 'expected a single-line output path ending in .tgz'
+    outdir=$(resolve_dir "$(dirname -- "$out")") || fail 'invalid output directory'
+    out="${outdir%/}/${out##*/}"
     if inside_source "$outdir" "$src"; then
-        fail "output must be outside $root_name/"
+        fail 'output must be outside the source directory'
     fi
     [[ ! -e "$out" && ! -L "$out" ]] || fail "output already exists: $out"
 
     prepare_gpg
     # The output filesystem receives only ciphertext and the public script.
-    work=$(mktemp -d -- "${outdir%/}/.private_keys.XXXXXXXX")
-    mkdir -- "$work/$root_name"
-    cp -- "$script_path" "$work/$root_name/$script_name"
-    chmod 700 -- "$work/$root_name/$script_name"
+    work=$(mktemp -d -- "${outdir%/}/.sealpack.XXXXXXXX")
+    cp -- "$script_path" "$work/$script_name"
+    chmod 700 -- "$work/$script_name"
 
-    # Archive the root directory itself and all its children (including dotfiles),
-    # except an existing copy of our script. Append the exact staged script copy.
-    # No plaintext tar or second copy of any secret is created on disk.
-    shopt -s dotglob nullglob
-    for file in "$src"/*; do
-        [[ ${file##*/} != "$script_name" ]] || continue
-        members+=("$root_name/${file##*/}")
-    done
-    shopt -u dotglob nullglob
+    # Tar sees "." and "./..." from the source, then a bare "sealpack.sh"
+    # from staging. Exclude only the source's top-level copy, give the staged
+    # member the same ./ prefix and replace the leading dot in all names.
+    # A basename cannot contain the / delimiter. Quote literal \ and & in
+    # the replacement. No plaintext filenames are staged on the output disk.
+    replacement=${root//\\/\\\\}
+    replacement=${replacement//&/'\&'}
     tar -cf - --hard-dereference \
-        -C "$(dirname -- "$src")" --no-recursion "$root_name" \
-        --recursion "${members[@]}" \
-        -C "$work" "$root_name/$script_name" |
+        --anchored --no-wildcards --exclude="./$script_name" \
+        --transform='s|^sealpack\.sh$|./&|' --transform="s/^\./$replacement/" \
+        -C "$src" . -C "$work" "$script_name" |
         gpg --no-options --symmetric --cipher-algo AES256 \
             --s2k-mode 3 --s2k-digest-algo SHA256 --s2k-count 65011712 \
             --no-symkey-cache --output "$work/$payload_name"
 
-    tar -C "$work" -czf "$work/archive.tgz" "$payload_name" \
-        -C "$work/$root_name" "$script_name"
+    tar -C "$work" -czf "$work/archive.tgz" "$payload_name" "$script_name"
     chmod 600 -- "$work/archive.tgz"
 
     # Publish only a complete archive; GNU mv -n may return success without
@@ -166,41 +180,44 @@ encrypt() {
 
 get_workroot() {
     local workroot
-    case "$(uname -s)" in
+    case "$1" in
         Linux)
             workroot=/dev/shm
             [[ $(stat -f -c %T -- "$workroot") == tmpfs ]] || fail '/dev/shm is not tmpfs'
             ;;
         MINGW*|MSYS*)
-            workroot=${PRIVATE_KEYS_WORKROOT:-}
-            [[ -n "$workroot" ]] || fail 'set PRIVATE_KEYS_WORKROOT to a secure working directory (e.g. /r/secure)'
+            workroot=${SEALPACK_WORKROOT:-}
+            [[ -n "$workroot" ]] || fail 'set SEALPACK_WORKROOT to a secure working directory (e.g. /r/secure)'
             ;;
         *) fail 'unsupported operating system' ;;
     esac
     [[ -d "$workroot" && -w "$workroot" && -x "$workroot" ]] || fail "invalid working directory: $workroot"
-    (cd -- "$workroot" && pwd -P) || fail "cannot access working directory: $workroot"
+    resolve_dir "$workroot" || fail "cannot access working directory: $workroot"
 }
 
 decrypt() {
-    local archive workroot plain status
+    local archive os workroot plain status root
+    local -a roots
     [[ $# -le 1 ]] || usage_error
     archive=${1-"$script_dir/$payload_name"}
     [[ -f "$archive" ]] || fail "archive not found: $archive"
-    workroot=$(get_workroot) || exit 1
+    os=$(uname -s)
+    workroot=$(get_workroot "$os") || exit 1
     prepare_gpg
-    work=$(mktemp -d -- "${workroot%/}/private_keys.XXXXXXXX")
-    plain="$work/private_keys.tar"
+    work=$(mktemp -d -- "${workroot%/}/sealpack.XXXXXXXX")
+    # Leave no fixed filenames reserved when restoring the original root.
+    plain=$(mktemp -- "$work/.sealed.XXXXXXXX")
     status="$work/gpg.status"
 
     # Only the ciphertext member is read from the outer archive. Never execute
     # or extract its unauthenticated script. Verify GPG's exit status before tar.
     case "$archive" in
         *.tgz|*.tar.gz)
-            tar -xOzf "$archive" -- "$payload_name" |
-                gpg --no-options --no-symkey-cache --status-file "$status" --decrypt --output "$plain"
+            tar --force-local -xOzf "$archive" -- "$payload_name" |
+                gpg --no-options --no-symkey-cache --status-file "$status" --decrypt --output - > "$plain"
             ;;
         *)
-            gpg --no-options --no-symkey-cache --status-file "$status" --decrypt --output "$plain" -- "$archive"
+            gpg --no-options --no-symkey-cache --status-file "$status" --decrypt --output - -- "$archive" > "$plain"
             ;;
     esac
 
@@ -216,6 +233,7 @@ decrypt() {
     ' "$status"; then
         fail 'payload is not a successfully decrypted integrity-protected symmetric message'
     fi
+    rm -- "$status"
 
     # Reject special files, symlinks and hard links before extraction. GNU tar's
     # verbose listing starts with a file-type character; escaped names ensure
@@ -224,33 +242,42 @@ decrypt() {
         LC_ALL=C awk 'substr($0,1,1) !~ /^[-d]$/ { bad=1 } END { exit bad }'; then
         fail 'invalid tar or unsupported member type'
     fi
-    # Accept only paths rooted in private_keys, never absolute or parent paths.
-    if ! tar -tf "$plain" --quoting-style=escape |
-        LC_ALL=C awk '$0 !~ /^private_keys(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/ { bad=1 } END { exit bad }'; then
+    # The first member declares the sole root, including its trailing slash.
+    # Compare escaped names literally. Never feed listing text back to tar.
+    # Use -P only for listing so absolute paths remain visible to the check.
+    if ! LC_ALL=C tar -Ptf "$plain" --quoting-style=escape |
+        LC_ALL=C awk -v os="$os" '
+            NR == 1 { root=$0; if (root !~ /^[^/]+\/$/) bad=1 }
+            index($0, root) != 1 || /(^|\/)\.\.?(\/|$)/ || /\/\// { bad=1 }
+            os != "Linux" && (index($0, "\\\\") || index($0, ":")) { bad=1 }
+            END { exit (NR == 0 || bad) }
+        '; then
         fail 'unexpected archive member path'
     fi
-    # Fresh private destination; do not restore directly to ~/.ssh or ~/.gnupg.
+    # Get the actual name from the filesystem, including hidden directories.
     tar -xf "$plain" -C "$work" --no-same-owner --no-same-permissions \
-        --keep-old-files -- "$root_name"
-    [[ -d "$work/$root_name" && ! -L "$work/$root_name" ]] || fail 'invalid inner directory'
-
-    # A Sealpack archive must contain its self-contained recovery script.
-    [[ -f "$work/$root_name/$script_name" ]] || fail "missing $script_name"
-    rm -- "$plain" "$status"
+        --keep-old-files
+    rm -- "$plain"
+    shopt -s dotglob nullglob
+    roots=("$work"/*)
+    [[ ${#roots[@]} == 1 ]] || fail 'expected exactly one recovered directory'
+    root=${roots[0]}
+    [[ -d "$root" && ! -L "$root" && $root != *$'\n'* && $root != *$'\r'* ]] ||
+        fail 'invalid inner directory'
+    [[ -f "$root/$script_name" && ! -L "$root/$script_name" ]] || fail "missing $script_name"
+    printf '%s\n' "$root"
     keep=1
-    printf '%s\n' "$work/$root_name"
 }
 
 case ${1-} in
-    -h|--help) [[ $# == 1 ]] || usage_error; usage ;;
-    encrypt|decrypt)
-        command=$1
-        shift
-        if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
-            usage
-        else
-            "$command" "$@"
-        fi
-        ;;
+    -h|--help) [[ $# == 1 ]] || usage_error; usage; exit 0 ;;
+    -e|--encrypt) command=encrypt ;;
+    -d|--decrypt) command=decrypt ;;
     *) usage_error ;;
 esac
+shift
+if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
+    usage
+else
+    "$command" "$@"
+fi

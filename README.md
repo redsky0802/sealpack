@@ -1,9 +1,36 @@
 # Sealpack
 
-A self-contained, passphrase-encrypted archive utility powered by GnuPG.
-Designed for backing up SSH identities, OpenPGP keys and their associated
-files, Sealpack uses a simple Bash script that travels with each archive.
-No OpenPGP key is required to encrypt or recover a backup.
+Sealpack is a self-contained, passphrase-encrypted archive utility for
+directories. Use it to back up VPN profiles, password manager exports, SSH
+identities, OpenPGP keys or other private files. Each archive carries its
+own copy of the Bash script. You need GnuPG and the backup passphrase to
+recover it, even on a machine with an empty keyring.
+
+## Quick start
+
+Download `sealpack.sh` from a trusted source and put the files you want to
+protect in a dedicated directory. Choose an independent backup passphrase
+when Pinentry prompts you.
+
+```sh
+bash sealpack.sh -e "VPN profiles" sealed.tgz
+restored=$(bash sealpack.sh -d sealed.tgz) &&
+    printf 'Recovered to %s\n' "$restored"
+```
+
+This example creates `sealed.tgz` next to `VPN profiles/`. On Linux it
+recovers the directory under `/dev/shm/sealpack.XXXXXXXX/` with its original
+name. On Git Bash, [set the work directory](#decrypt-on-git-bash) first.
+
+| Command | Action |
+| --- | --- |
+| `-e SOURCE_DIR OUTPUT.tgz` | Encrypt an existing directory. |
+| `-e OUTPUT.tgz` | Encrypt the directory containing the running script. |
+| `-d BACKUP.tgz` | Recover a backup. Also accepts `.tar.gz` or the extracted ciphertext. |
+| `-d` | Read `sealed.tar.gpg` beside the running script. |
+| `-h` | Show usage and requirements. |
+
+The long options are `--encrypt`, `--decrypt` and `--help`.
 
 ## Requirements
 
@@ -11,161 +38,122 @@ No OpenPGP key is required to encrypt or recover a backup.
 - Bash, GNU tar, GNU coreutils, findutils, awk, and GnuPG with
   `--no-symkey-cache` support.
 - A working Pinentry for interactive passphrase entry.
-- Linux: `/dev/shm` mounted as tmpfs.
-- Git Bash: an existing, access-controlled working directory on a RAM disk
-  or encrypted volume. No automatic fallback to `%TEMP%` is provided.
+- Linux recovery requires `/dev/shm` mounted as tmpfs.
+- Git Bash recovery requires an existing, access-controlled working
+  directory on a RAM disk or encrypted volume.
 
-Check the required tools with:
-
-```sh
-command -v bash tar gpg find awk stat mktemp
-```
-
-## Quick start
-
-Download `sealpack.sh` from a trusted copy of the repository. Keep the
-script somewhere separate from your secret data, if desired. You can also
-use the copy included in a backup after verifying it independently.
+## Encrypt
 
 ```sh
-bash sealpack.sh --help
+bash sealpack.sh -e /secure/exports /backup/december.tgz
 ```
 
-Prepare a directory **named `private_keys`**. Organize its contents however
-suits your recovery workflow. For example:
+Keep the source on a protected filesystem outside your Git working tree.
+For a single export, put the file in a directory of its own. Sealpack
+includes **everything in the directory**, including hidden files and empty
+directories. It does not modify or remove the originals. Only regular files
+and directories are supported. Hard links are stored as independent files.
+Symbolic links, devices, FIFOs and sockets are rejected. Do not edit the
+source tree during encryption.
 
-```text
-private_keys/
-├── ids/
-│   ├── rsa/
-│   └── ed25519/
-├── GPG1/
-└── GPG2/
-```
+The output must be a new `.tgz` file outside the source tree. Its parent
+directory must exist. Use single-line paths for the script, source,
+output and workspace. The root name comes from the resolved source
+directory. Choose names that work on every intended recovery filesystem.
 
-Keep this directory on an appropriate protected filesystem, not in a Git
-working tree. Set restrictive permissions on Linux and appropriate NTFS
-ACLs on Windows. Only regular files and directories are supported.
-
-### Encrypt
-
-```sh
-bash sealpack.sh encrypt /path/to/private_keys /path/to/private_keys.tgz
-```
-
-If the script is already inside `private_keys/`, use the shorter form:
-
-```sh
-bash /path/to/private_keys/sealpack.sh encrypt /path/to/private_keys.tgz
-```
-
-The source directory is resolved from the script location in the shorter
-form, not the current working directory. The output parent directory must
-already exist. The output must have a `.tgz` extension, be outside the
-source directory, and not already exist.
-
-Pinentry asks for an independent backup passphrase. The source directory is
-not modified. The script inserts a byte-identical copy of the running
-script in both archive layers, replacing any existing top-level
-`private_keys/sealpack.sh` **in the archive only**. All other files,
-including hidden files, are included. Hard-linked source files are stored as
-independent regular files; symbolic links, devices, FIFOs and sockets are
-rejected. Do not edit the source tree during encryption.
+The top-level name `sealpack.sh` is reserved. The running script replaces
+any existing file of that name **in the archive only**. Nested files with
+the same name are preserved. The short form `-e OUTPUT.tgz` prints the
+selected source and requires an explicit source if `.git` or
+`sealed.tar.gpg` is present. This helps avoid packing a checkout or an
+unpacked outer archive by mistake.
 
 ### Archive format
 
 ```text
-private_keys.tgz                      (gzip-compressed tar)
-├── private_keys.tar.gpg              (encrypted tar)
-│   └── private_keys/
-│       ├── ids/
-│       ├── GPG1/
-│       ├── GPG2/
+sealed.tgz
+├── sealed.tar.gpg
+│   └── VPN profiles/
+│       ├── home.conf
+│       ├── travel.conf
 │       └── sealpack.sh
 └── sealpack.sh
 ```
 
-The inner tar is streamed into GnuPG. Only encrypted data and the public
-script are staged on the output filesystem. The complete outer archive is
-published without overwriting an existing backup.
+The outer gzip-compressed tar always contains just `sealed.tar.gpg` and
+`sealpack.sh`. You can rename the outer archive freely. Its filename is
+public. The original directory name and its contents are inside the
+encrypted tar. Both script copies are byte-identical at creation time.
 
-### Decrypt on Linux
+Sealpack streams the inner tar into GnuPG. Only encrypted data and the
+public script are staged on the output filesystem. The completed archive
+is published without overwriting an existing backup.
 
-Use an independently trusted script to read the archive directly:
+## Decrypt on Linux
+
+Use an independently trusted copy of the script. Either input below recovers
+the same directory into a fresh workspace.
 
 ```sh
-keys_dir=$(bash sealpack.sh decrypt /path/to/private_keys.tgz) &&
-    printf 'Recovered to %s\n' "$keys_dir"
+bash sealpack.sh -d /backup/december.tgz
+bash sealpack.sh -d /path/to/sealed.tar.gpg
 ```
 
-GnuPG must complete a successful, integrity-protected symmetric decryption
-before the decrypted tar is extracted. Unencrypted OpenPGP packets are
-rejected. The inner archive must contain `private_keys/sealpack.sh`.
-The recovered directory is under `/dev/shm/private_keys.XXXXXXXX/`. Standard
-output contains only the absolute path of the recovered `private_keys/`
-directory on success; diagnostics and Pinentry are separate from this path.
-The intermediate plaintext tar is removed after extraction.
+With no input argument, `-d` reads `sealed.tar.gpg` beside the script,
+regardless of the calling directory. Independently verify an outer script
+before running it.
 
-You may also decrypt the extracted `private_keys.tar.gpg` directly:
+Sealpack checks that GnuPG completed a symmetric decryption with integrity
+protection. The inner tar must begin with one top-level directory, contain
+only members under that root and include its `sealpack.sh`. The intermediate
+plaintext tar is removed after extraction. On success stdout contains only
+the absolute path to the recovered directory. Each recovery needs its own
+[cleanup](#clean-up).
+
+## Decrypt on Git Bash
+
+Create or mount a secure volume first, such as a RAM disk at `R:` or an
+encrypted container. Create an access-controlled directory on it and set
+`SEALPACK_WORKROOT` before decrypting.
 
 ```sh
-bash sealpack.sh decrypt /path/to/private_keys.tar.gpg
+export SEALPACK_WORKROOT=/r/secure
+restored=$(bash sealpack.sh -d /d/backup/sealed.tgz) &&
+    printf 'Recovered to %s\n' "$restored"
 ```
 
-With no archive argument, `decrypt` reads `private_keys.tar.gpg` beside the
-script. An outer archive can be extracted to obtain that payload and the
-script, but do not execute an unverified outer script.
+There is no fallback to `%TEMP%`. The script checks that the directory is
+accessible but cannot determine whether a Windows volume is encrypted or
+resident in RAM. It neither mounts nor unmounts volumes. Linux always uses
+`/dev/shm` and ignores this variable.
 
-### Decrypt on Git Bash
+## Update a backup
 
-Create or mount a secure volume first (for example a RAM disk at `R:` or an
-encrypted container). Create an access-controlled working directory on it.
-Then run:
+After recovery, edit the directory and run a trusted copy of Sealpack.
 
 ```sh
-export PRIVATE_KEYS_WORKROOT=/r/secure
-keys_dir=$(bash sealpack.sh decrypt /d/backup/private_keys.tgz) &&
-    printf 'Recovered to %s\n' "$keys_dir"
+bash /path/to/sealpack.sh -e "$restored" /backup/updated.tgz
 ```
 
-On Linux the environment variable is ignored: `/dev/shm` must be tmpfs.
-On Git Bash the variable is required and the directory must already exist.
-The script checks that the directory is accessible, but cannot determine
-whether a Windows volume is encrypted or resident in RAM. It neither mounts
-nor unmounts volumes. Windows ACLs, paging and hibernation require separate
-attention. Use filenames supported by the destination filesystem.
-
-### Update a backup
-
-After a successful `decrypt`, edit the contents of the recovered directory
-as needed, then use the embedded script if you trust it:
+To use the embedded copy after verifying it, omit the source argument.
 
 ```sh
-bash "$keys_dir/sealpack.sh" encrypt /path/to/private_keys-new.tgz
+bash "$restored/sealpack.sh" -e /backup/updated.tgz
 ```
 
-Or use a newer, independently trusted script without replacing the old
-embedded script on disk:
+Both commands use the recovered directory even when run from elsewhere.
+Pick one and use a fresh output path. Decrypt the new backup and verify
+its contents before retiring the old one or removing the originals.
+
+## Clean up
+
+A successful recovery leaves plaintext in the private working directory.
+After verifying the path printed by Sealpack, leave that directory and
+remove the unique parent of the recovered directory. For example, on
+Linux, use the actual workspace name in place of `XXXXXXXX`.
 
 ```sh
-bash /path/to/sealpack.sh encrypt "$keys_dir" /path/to/private_keys-new.tgz
-```
-
-Verify that the new archive decrypts correctly and that it contains all
-needed files before retiring any old backup. The old backup is never
-automatically overwritten. Updating the tool in the repository is enough to
-include the new version in the next generated archive.
-
-### Clean up
-
-After a successful decryption, the caller owns the recovered directory.
-Do not leave plaintext keys in the temporary workspace. After checking that
-`keys_dir` is the exact path returned by the script, leave the directory and
-remove its parent (the uniquely named working directory):
-
-```sh
-cd "$HOME"
-rm -rf -- "${keys_dir%/*}"
+cd "$HOME" && rm -rf -- /dev/shm/sealpack.XXXXXXXX
 ```
 
 If restored directories have restrictive owner permissions, first make
@@ -198,7 +186,7 @@ guarantee of secure erasure on physical storage.
   data where possible. SIGKILL, sudden power loss, unexpected filesystem
   errors, and concurrent modifications cannot be made fully safe. The
   script is not a replacement for an offline, independently verified backup.
-- No files are automatically installed in `~/.ssh` or `~/.gnupg`.
+- Recovery never installs files into your live configuration.
 
 ## Tests
 
